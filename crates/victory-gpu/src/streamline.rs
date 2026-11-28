@@ -1835,7 +1835,15 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         options.color_height = planes.size[1];
         options.on_error_callback = Some(present_error);
         // SAFETY: filled options for viewport 0, on the presenting thread.
-        let code = unsafe { set_options(&viewport, &options) };
+        let mut code = unsafe { set_options(&viewport, &options) };
+        if on && generated > 1 && code == 38 {
+            tracing::warn!(asked = generated + 1, "DLSS Frame Generation: card/driver rejected multi-frame (code 38), falling back to 2x");
+            generated = 1;
+            options.num_frames_to_generate = generated;
+            FG_TIMES.store(generated + 1, Relaxed);
+            // SAFETY: retrying filled options with 2x (1 generated frame) on the presenting thread.
+            code = unsafe { set_options(&viewport, &options) };
+        }
         tracing::info!(frame, on, times = generated + 1, code, result = abi::result_name(code), "DLSS Frame Generation switched");
         // 39, "warning: out of VRAM": the options are set all the same, with the card's memory
         // past its budget. Taken as set: asked again at every present (1,828 times in one

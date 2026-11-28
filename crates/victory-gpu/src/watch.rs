@@ -322,10 +322,45 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
 /// then answers from the journal until [`ask_ahead_done`]. The world's
+static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a submission's one asking (`ask_once`) currently stands.
+pub(crate) fn kept() -> bool {
+    KEPT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn merge_ahead(ahead: &mut Vec<(usize, usize)>) {
+    if ahead.len() < 2 {
+        return;
+    }
+    ahead.sort_unstable();
+    let mut write = 0;
+    for read in 1..ahead.len() {
+        let (a, b) = ahead[read];
+        if a <= ahead[write].1 {
+            ahead[write].1 = ahead[write].1.max(b);
+        } else {
+            write += 1;
+            ahead[write] = (a, b);
+        }
+    }
+    ahead.truncate(write + 1);
+}
+
+fn ahead_contains(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
+    let idx = ahead.partition_point(|&(a, _)| a <= first);
+    idx > 0 && ahead[idx - 1].1 >= last
+}
+
 /// submissions refresh thousands of host copies (6,664 askings a frame,
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    // The submission's one asking stands ([`ask_once`]): what it does not
+    // hold is left to `writes`. Check before allocating or sorting.
+    if kept() || journal().kept {
+        return;
+    }
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
@@ -337,11 +372,6 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         return;
     }
     pieces.sort_unstable();
-    // The submission's one asking stands ([`ask_once`]): what it does not
-    // hold is left to `writes`.
-    if journal().kept {
-        return;
-    }
     let _all = Asking::hold_all();
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     let mut i = 0;
@@ -359,6 +389,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         ask_run(&pieces[i..k], &mut asked, &mut written);
         i = k;
     }
+    merge_ahead(&mut asked);
     note_hot(&written);
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
@@ -557,24 +588,33 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         let mut j = journal_mut();
         std::mem::take(&mut j.ahead)
     };
+    merge_ahead(&mut ahead);
     // `ask_ahead` leaves a range that lies alone to `writes`, which asks
     // once per flush: with one asking for the submission that was every
     // such range asked again at each of its 70 flushes (run 76: 2,300
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
+    let mut rest: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|&&(start, end)| start < end && !published(start, end))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .filter(|&(first, last)| !ahead_contains(&ahead, first, last))
+        .collect();
+    rest.sort_unstable();
+    rest.dedup();
     let mut written = Vec::new();
-    for &(start, end) in ranges {
-        if start >= end || published(start, end) {
+    let mut prev: Option<(usize, usize)> = None;
+    for (first, last) in rest {
+        if prev.is_some_and(|(a, b)| a <= first && last <= b) {
             continue;
         }
-        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
-            && let Some(pages) = kernel_written(first, last)
-        {
+        if let Some(pages) = kernel_written(first, last) {
             written.extend(pages);
             ahead.push((first, last));
+            prev = Some((first, last));
         }
     }
+    merge_ahead(&mut ahead);
     note_hot(&written);
     let mut j = journal_mut();
     // A number of its own, and the one this asking stands under: between
@@ -587,6 +627,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         j.note(page, parts, now);
     }
     j.kept = !ahead.is_empty();
+    KEPT.store(j.kept, std::sync::atomic::Ordering::Relaxed);
     j.ahead = ahead;
 }
 
@@ -596,6 +637,7 @@ pub(crate) fn ask_once_end() {
     let mut j = journal_mut();
     if j.kept {
         j.kept = false;
+        KEPT.store(false, std::sync::atomic::Ordering::Relaxed);
         j.ahead.clear();
     }
 }
@@ -660,9 +702,7 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
+    ahead_contains(&j.ahead, first, last)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
@@ -681,7 +721,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
+    let ahead = |j: &Journal| ahead_contains(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
@@ -765,7 +805,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
     let j = journal();
-    if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if !known && !ahead_contains(&j.ahead, first, last) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {

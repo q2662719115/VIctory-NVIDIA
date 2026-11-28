@@ -412,6 +412,13 @@ fn may_hold_shaders(path: &std::path::Path) -> bool {
                 | "pri"
                 | "config"
                 | "alignmentchunk"
+                | "zip"
+                | "7z"
+                | "rar"
+                | "xvd"
+                | "pdb"
+                | "log"
+                | "txt"
         ),
     }
 }
