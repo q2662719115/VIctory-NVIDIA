@@ -456,11 +456,32 @@ fn sweep() {
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
-    crate::pool::room(host().and_then(|h| h.video_memory()));
+    let video = host().and_then(|h| h.video_memory());
+    crate::pool::room(video);
+    memory_now(video);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+}
+
+/// Once a second at info: the process's committed memory and the card's
+/// memory in use (for the scene-change benchmark's table): whether they
+/// climb at scene changes, where residency waits pile up.
+fn memory_now(video: Option<[u64; 4]>) {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    let [budget, used, _, shared] = video.unwrap_or_default();
+    tracing::info!(
+        "memory now: committed {} MB, the card's own {} MB in use of a budget of {} MB, the PC's shared with the card {} MB in use",
+        c.PagefileUsage >> 20,
+        used >> 20,
+        budget >> 20,
+        shared >> 20
+    );
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -4202,6 +4223,128 @@ mod font;
 mod menu;
 mod panel;
 mod place;
+mod recycle;
+
+/// Textures brought up to date ahead of their submission
+/// (`VICTORY_REFRESH_EARLY=1`; off by default).
+///
+/// A texture a list names is refreshed when the list is submitted
+/// ([`Batch::refresh_textures`]): read from title memory, hashed and, if it
+/// changed, detiled into its staging buffer, on the submitting thread and
+/// the threads beside it, while the card waits. At a scene change that was
+/// 140-780 ms a frame summed over threads (measured in ScarlettPort, `docs/perf-transitions.md` there).
+/// With the switch, the moment a list names the texture (on the title's
+/// thread that records it) it is also handed to [`THREADS`] threads of
+/// ours, which refresh it then. The refresh at submission still runs, and
+/// finds the texture as the early one left it unless the title wrote it
+/// since (the write watch and the guards say so, as between two
+/// submissions): the bytes uploaded are the same as without the switch,
+/// only most of the reading and detiling is done before.
+mod early {
+    use std::collections::{HashSet, VecDeque};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+    use crate::texture::Staging;
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_EARLY").is_some_and(|v| v == "1"))
+    }
+
+    /// Threads that refresh early.
+    const THREADS: usize = 2;
+    /// More waiting than this: no more are taken until they are done.
+    const MOST: usize = 4096;
+
+    struct Queue {
+        waiting: VecDeque<Arc<Staging>>,
+        /// Those waiting, by address.
+        named: HashSet<usize>,
+    }
+
+    static QUEUE: std::sync::LazyLock<Mutex<Queue>> =
+        std::sync::LazyLock::new(|| Mutex::new(Queue { waiting: VecDeque::new(), named: HashSet::new() }));
+    static MORE: Condvar = Condvar::new();
+    /// Asked, taken, done, refused for want of room.
+    static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+    /// `staging` is named by a list being recorded: refreshed soon, on a
+    /// thread of ours.
+    pub(super) fn ask(staging: &Arc<Staging>) {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            for i in 0..THREADS {
+                let _ = std::thread::Builder::new().name(format!("early refresh {i}")).spawn(serve);
+            }
+        });
+        COUNTS[0].fetch_add(1, Relaxed);
+        let key = Arc::as_ptr(staging) as usize;
+        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if q.named.contains(&key) {
+            return;
+        }
+        if q.waiting.len() >= MOST {
+            COUNTS[3].fetch_add(1, Relaxed);
+            return;
+        }
+        q.named.insert(key);
+        q.waiting.push_back(staging.clone());
+        drop(q);
+        COUNTS[1].fetch_add(1, Relaxed);
+        MORE.notify_one();
+    }
+
+    fn serve() {
+        loop {
+            let staging = {
+                let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(s) = q.waiting.pop_front() {
+                        q.named.remove(&(Arc::as_ptr(&s) as usize));
+                        break s;
+                    }
+                    q = MORE.wait(q).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let started = std::time::Instant::now();
+            // What only the submission's refresh may do is left to it.
+            staging.refresh_early();
+            // Counted apart: not the submission's preparing.
+            let us = started.elapsed().as_micros() as u64;
+            super::PREPARING[2].fetch_sub(us.min(super::PREPARING[2].load(Relaxed)), Relaxed);
+            let n = COUNTS[2].fetch_add(1, Relaxed) + 1;
+            if n.is_power_of_two() && n >= 1024 {
+                tracing::info!(
+                    asked = COUNTS[0].load(Relaxed),
+                    taken = COUNTS[1].load(Relaxed),
+                    done = n,
+                    no_room = COUNTS[3].load(Relaxed),
+                    "textures refreshed ahead of their submission (VICTORY_REFRESH_EARLY=1)"
+                );
+            }
+        }
+    }
+}
+
+/// A buffer of at least `size` bytes for one recording of a list: taken
+/// again from [`recycle`] (`VICTORY_BUFFER_POOL=1`) or made by `make`. Its
+/// bytes may be another recording's: for callers that write all they read.
+fn recycled(
+    kind: recycle::Kind,
+    size: u64,
+    make: impl FnOnce(u64) -> Option<(ID3D12Resource, *mut u8)>,
+) -> Option<(ID3D12Resource, *mut u8)> {
+    let Some(class) = recycle::class(size).filter(|_| recycle::on()) else {
+        return make(size);
+    };
+    if let Some(taken) = recycle::take(kind, class) {
+        return Some(taken);
+    }
+    let (buffer, data) = make(class)?;
+    recycle::keep(kind, class, &buffer, data);
+    Some((buffer, data))
+}
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -7698,7 +7841,12 @@ impl HostList {
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+        // (Every caller writes all `size` bytes: one taken again may be.)
+        let (buffer, data) = if card_steps::stage() > 1 {
+            recycled(recycle::Kind::Shared, size, |size| host.shared_buffer(size))?
+        } else {
+            recycled(recycle::Kind::Upload, size, |size| host.upload_buffer(size))?
+        };
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
@@ -8053,6 +8201,9 @@ impl HostList {
     /// Brings a texture's staging buffer up to date when the list is
     /// submitted, keeping it alive until the list is reset.
     pub(crate) fn defer_texture(&self, staging: std::sync::Arc<crate::texture::Staging>) {
+        if early::on() {
+            early::ask(&staging);
+        }
         self.deferred().copies.push(Step::Texture(staging));
     }
 
