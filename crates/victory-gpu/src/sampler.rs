@@ -26,8 +26,111 @@ struct Fields {
     border: [f32; 4],
 }
 
+/// Sharper textures than the console's, asked for on the host (both off by
+/// default, and then every sampler is the console's to the bit):
+///
+/// - `VICTORY_ANISO=2..16`: samplers that filter linearly in all of
+///   minification, magnification and mips (not comparison or min/max ones)
+///   filter anisotropically, with at least that much anisotropy. The console
+///   asks for little or none on many surfaces seen at a slant (roads,
+///   floors), which then blur a few metres away at 1440p and 4K.
+/// - `VICTORY_MIP_BIAS=<lod>` (say `-0.5`): added to the LOD bias of every
+///   sampler with mips, so that a sharper level is chosen (what an upscaler
+///   wants: the title picks its levels for the lower render resolution).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Tune {
+    pub(crate) aniso: u32,
+    pub(crate) bias: f32,
+}
+
+impl Tune {
+    pub(crate) const NONE: Tune = Tune {
+        aniso: 0,
+        bias: 0.0,
+    };
+
+    fn parse(aniso: Option<&str>, bias: Option<&str>) -> Tune {
+        let aniso = aniso
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&n| n >= 2)
+            .map_or(0, |n| n.min(16));
+        let bias = bias
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|b| b.is_finite())
+            .map_or(0.0, |b| {
+                b.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+            });
+        Tune { aniso, bias }
+    }
+
+    /// The switches of this process, read once.
+    pub(crate) fn env() -> Tune {
+        static TUNE: std::sync::OnceLock<Tune> = std::sync::OnceLock::new();
+        *TUNE.get_or_init(|| {
+            let var = |n: &str| std::env::var(n).ok();
+            let tune = Tune::parse(
+                var("VICTORY_ANISO").as_deref(),
+                var("VICTORY_MIP_BIAS").as_deref(),
+            );
+            if tune != Tune::NONE {
+                tracing::info!(
+                    aniso = tune.aniso,
+                    mip_bias = tune.bias,
+                    "samplers sharpened on the host"
+                );
+            }
+            tune
+        })
+    }
+
+    /// A host sampler's filter, LOD bias and anisotropy with the switches:
+    /// `filter` is the D3D12 filter, `min_lod`/`max_lod` its LOD range (a
+    /// sampler with mips has a range).
+    pub(crate) fn apply(
+        self,
+        filter: u32,
+        bias: f32,
+        anisotropy: u32,
+        min_lod: f32,
+        max_lod: f32,
+    ) -> (u32, f32, u32) {
+        let mipped = max_lod > min_lod;
+        let (mut filter, mut bias, mut anisotropy) = (filter, bias, anisotropy);
+        // MIN_MAG_MIP_LINEAR or ANISOTROPIC, plain reduction.
+        if mipped && self.aniso >= 2 && (filter == 0x15 || filter == 0x55) {
+            let had = if filter == 0x55 { anisotropy } else { 1 };
+            filter = 0x55;
+            anisotropy = had.max(self.aniso).min(16);
+        }
+        if mipped && self.bias != 0.0 {
+            let base = if bias.is_nan() { 0.0 } else { bias };
+            bias = (base + self.bias).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX);
+        }
+        (filter, bias, anisotropy)
+    }
+}
+
 impl Fields {
     fn host(&self) -> D3D12_SAMPLER_DESC {
+        self.host_with(Tune::env())
+    }
+
+    fn host_with(&self, tune: Tune) -> D3D12_SAMPLER_DESC {
+        let mut d = self.console_host();
+        let (filter, bias, anisotropy) = tune.apply(
+            d.Filter.0 as u32,
+            d.MipLODBias,
+            d.MaxAnisotropy,
+            d.MinLOD,
+            d.MaxLOD,
+        );
+        d.Filter = D3D12_FILTER(filter as i32);
+        d.MipLODBias = bias;
+        d.MaxAnisotropy = anisotropy;
+        d
+    }
+
+    fn console_host(&self) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
         let aniso = self.mag >= 2 || self.min >= 2;
         // The console compares when the instruction says so, with the
@@ -225,5 +328,141 @@ mod tests {
             ]
         );
         assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
+    }
+
+    fn trilinear() -> Fields {
+        Fields {
+            mag: 1,
+            min: 1,
+            mip: 2,
+            mode: 0,
+            address: [1, 1, 1],
+            anisotropy: 0,
+            compare: 0,
+            min_lod: 0.0,
+            max_lod: 13.0,
+            bias: -0.25,
+            border: [0.0; 4],
+        }
+    }
+
+    fn same(a: &D3D12_SAMPLER_DESC, b: &D3D12_SAMPLER_DESC) -> bool {
+        a.Filter == b.Filter
+            && a.MipLODBias.to_bits() == b.MipLODBias.to_bits()
+            && a.MaxAnisotropy == b.MaxAnisotropy
+            && a.MinLOD.to_bits() == b.MinLOD.to_bits()
+            && a.MaxLOD.to_bits() == b.MaxLOD.to_bits()
+            && a.ComparisonFunc == b.ComparisonFunc
+            && [a.AddressU, a.AddressV, a.AddressW] == [b.AddressU, b.AddressV, b.AddressW]
+    }
+
+    #[test]
+    fn untuned_samplers_are_bit_identical() {
+        let mut f = trilinear();
+        for (mag, min, mip, compare, bias) in [
+            (1, 1, 2, 0, -0.25),
+            (0, 0, 1, 0, -0.0),
+            (3, 3, 2, 0, 0.5),
+            (1, 1, 2, 4, 0.0),
+            (1, 0, 0, 0, f32::NAN),
+        ] {
+            f.mag = mag;
+            f.min = min;
+            f.mip = mip;
+            f.compare = compare;
+            f.bias = bias;
+            assert!(same(&f.console_host(), &f.host_with(Tune::NONE)), "{f:?}");
+        }
+        // -0.0 keeps its sign: nothing is added when no bias is asked.
+        f = trilinear();
+        f.bias = -0.0;
+        assert_eq!(
+            f.host_with(Tune::NONE).MipLODBias.to_bits(),
+            (-0.0f32).to_bits()
+        );
+    }
+
+    #[test]
+    fn aniso_applies_to_linear_mipped_samplers_only() {
+        let tune = Tune {
+            aniso: 16,
+            bias: 0.0,
+        };
+        let d = trilinear().host_with(tune);
+        assert_eq!((d.Filter.0, d.MaxAnisotropy), (0x55, 16));
+        // The console's own anisotropy stays where it is higher than asked.
+        let mut f = trilinear();
+        f.mag = 3;
+        f.anisotropy = 16;
+        assert_eq!(
+            f.host_with(Tune {
+                aniso: 8,
+                bias: 0.0
+            })
+            .MaxAnisotropy,
+            16
+        );
+        f.anisotropy = 4;
+        assert_eq!(
+            f.host_with(Tune {
+                aniso: 8,
+                bias: 0.0
+            })
+            .MaxAnisotropy,
+            8
+        );
+        // Point, point mips, no mips, comparison and min/max stay.
+        let mut point = trilinear();
+        point.mag = 0;
+        point.min = 0;
+        let mut point_mip = trilinear();
+        point_mip.mip = 1;
+        let mut flat = trilinear();
+        flat.mip = 0;
+        let mut compare = trilinear();
+        compare.compare = 4;
+        let mut minimum = trilinear();
+        minimum.mode = 1;
+        for f in [point, point_mip, flat, compare, minimum] {
+            assert!(same(&f.console_host(), &f.host_with(tune)), "{f:?}");
+        }
+    }
+
+    #[test]
+    fn bias_adds_to_mipped_samplers_and_clamps() {
+        let tune = Tune {
+            aniso: 0,
+            bias: -0.5,
+        };
+        assert_eq!(trilinear().host_with(tune).MipLODBias, -0.75);
+        let mut point_mip = trilinear();
+        point_mip.mag = 0;
+        point_mip.min = 0;
+        point_mip.mip = 1;
+        assert_eq!(point_mip.host_with(tune).MipLODBias, -0.75);
+        let mut flat = trilinear();
+        flat.mip = 0;
+        assert_eq!(flat.host_with(tune).MipLODBias, -0.25);
+        let mut low = trilinear();
+        low.bias = -16.0;
+        assert_eq!(low.host_with(tune).MipLODBias, D3D12_MIP_LOD_BIAS_MIN);
+        let mut nan = trilinear();
+        nan.bias = f32::NAN;
+        assert_eq!(nan.host_with(tune).MipLODBias, -0.5);
+    }
+
+    #[test]
+    fn switches_read_from_text() {
+        assert_eq!(Tune::parse(None, None), Tune::NONE);
+        assert_eq!(
+            Tune::parse(Some("16"), Some("-0.58")),
+            Tune {
+                aniso: 16,
+                bias: -0.58
+            }
+        );
+        assert_eq!(Tune::parse(Some("64"), None).aniso, 16);
+        assert_eq!(Tune::parse(Some("1"), Some("x")), Tune::NONE);
+        assert_eq!(Tune::parse(Some("0"), Some("nan")), Tune::NONE);
     }
 }

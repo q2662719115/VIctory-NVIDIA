@@ -135,15 +135,28 @@ fn aniso_point_mip(device: &ID3D12Device) -> bool {
     })
 }
 
-fn words(s: &StaticSampler, aniso_point_mip_supported: bool) -> Words {
+/// A static sampler's words with this process's sampler switches: what the
+/// pipeline is given and the list keeps.
+pub(crate) fn words(s: &StaticSampler, aniso_point_mip_supported: bool) -> Words {
+    words_with(s, aniso_point_mip_supported, crate::sampler::Tune::env())
+}
+
+fn words_with(s: &StaticSampler, aniso_point_mip_supported: bool, tune: crate::sampler::Tune) -> Words {
     let [u, v, w] = s.address;
-    [
+    let (filter, bias, anisotropy) = tune.apply(
         s.filter_for_host(aniso_point_mip_supported),
+        s.mip_lod_bias,
+        s.max_anisotropy,
+        s.min_lod,
+        s.max_lod,
+    );
+    [
+        filter,
         u,
         v,
         w,
-        s.mip_lod_bias.to_bits(),
-        s.max_anisotropy,
+        bias.to_bits(),
+        anisotropy,
         s.comparison,
         s.border,
         s.min_lod.to_bits(),
@@ -283,5 +296,44 @@ mod tests {
         assert_eq!(parse("15 3 3"), None);
         assert_eq!(parse("15 3 3 3 0 1 1 0 0 41400000 7"), None);
         assert_eq!(parse(""), None);
+    }
+
+    fn trilinear() -> StaticSampler {
+        StaticSampler {
+            filter: 0x15,
+            address: [1, 1, 1],
+            mip_lod_bias: -0.25,
+            max_anisotropy: 1,
+            comparison: 4,
+            border: 0,
+            min_lod: 0.0,
+            max_lod: 15.0,
+        }
+    }
+
+    #[test]
+    fn untuned_words_are_the_samplers_own() {
+        use crate::sampler::Tune;
+        let s = trilinear();
+        let w = words_with(&s, true, Tune::NONE);
+        assert_eq!(w, [0x15, 1, 1, 1, (-0.25f32).to_bits(), 1, 4, 0, 0, 15.0f32.to_bits()]);
+        let mut aniso_point = s;
+        aniso_point.filter = 0x54;
+        assert_eq!(words_with(&aniso_point, false, Tune::NONE)[0], 0x55);
+    }
+
+    #[test]
+    fn tuned_words_carry_the_effective_values() {
+        use crate::sampler::Tune;
+        let tune = Tune { aniso: 16, bias: -0.5 };
+        let w = words_with(&trilinear(), true, tune);
+        assert_eq!((w[0], f32::from_bits(w[4]), w[5]), (0x55, -0.75, 16));
+        // A comparison sampler keeps its filter; a sampler without mips its bias.
+        let mut cmp = trilinear();
+        cmp.filter = 0x95;
+        assert_eq!(words_with(&cmp, true, tune)[0], 0x95);
+        let mut flat = trilinear();
+        flat.max_lod = 0.0;
+        assert_eq!(words_with(&flat, true, tune)[4], (-0.25f32).to_bits());
     }
 }
